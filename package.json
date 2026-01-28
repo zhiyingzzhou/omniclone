@@ -1,6 +1,6 @@
 {
   "name": "omniclone",
-  "version": "0.1.0",
+  "version": "0.0.1",
   "private": true,
   "description": "OmniClone（全域克隆）：一键导出离线文件（快照 HTML / 交互 HTML，SingleFile），离线尽量还原页面样式与纯客户端功能（React/Vite/TypeScript）。",
   "scripts": {

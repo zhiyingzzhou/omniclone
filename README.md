@@ -4,7 +4,7 @@
 - 快照：单文件 `HTML`
 - 交互：单文件 `HTML`（尽量保留脚本）
 
-## 已实现（0.1.0 原型）
+## 已实现（0.0.1 原型）
 
 - 使用第三方库 **SingleFile（[single-file-core](https://github.com/gildas-lormeau/single-file-core)）** 进行页面序列化与资源内联（AGPL-3.0-or-later）
 - 两种导出模式：
