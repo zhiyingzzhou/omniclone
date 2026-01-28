@@ -6,7 +6,7 @@
 
 ## 已实现（0.1.0 原型）
 
-- 使用第三方库 **SingleFile（single-file-core）** 进行页面序列化与资源内联（AGPL）
+- 使用第三方库 **SingleFile（[single-file-core](https://github.com/gildas-lormeau/single-file-core)）** 进行页面序列化与资源内联（AGPL-3.0-or-later）
 - 两种导出模式：
   - **交互模式**：导出 **单文件 HTML**（尽量保留脚本与资源内联）。为兼容 Next.js/webpack 的动态 chunk，会注入 `<base href="原站URL">` 让缺失资源尽量回到原站加载（通常需要联网）；同时注入“静态资源锁定脚本”，尽量避免图片/SVG 等被站点脚本改回远程 URL
   - **快照模式**：导出 **单文件 HTML**，移除/阻止脚本，更稳，适合只要样式与内容一致
@@ -15,9 +15,7 @@
   - Service Worker 负责注入/收集 HTML
   - Offscreen Document 负责 `URL.createObjectURL`（MV3 SW 没有 DOM）
   - downloads API 触发保存到本地
-
-> 这是“基础版”：目标是**不引入 debugger 权限**的前提下，把“单文件 HTML + 资源内联 + 可靠下载链路”先做稳。更复杂的离线 API 录制/回放暂不在范围内。
-
+  
 ## 开发与构建（React + Vite + TypeScript）
 
 本仓库源码是 TS/React，需要先构建，再在浏览器里加载 `dist/`。
@@ -50,20 +48,49 @@ npm run dev
    - 只要“打开就像”且更稳，选 **快照模式**
 4. 点 **一键导出单文件**
 5. 等待下载完成（页面越复杂，导出越久）
-6. 打开导出文件：
-   - 导出的 `*.html`：一般可直接双击打开；若遇到某些站点在 `file://` 下不兼容，可用本地 HTTP 服务打开：
-
-```bash
-cd ~/Downloads
-python3 -m http.server 8000
-# 浏览器打开 http://127.0.0.1:8000/
-```
 
 ## 重要限制（当前原型）
 
 - 交互模式只能保证“纯前端逻辑”尽量可用：如果原站强依赖后端/鉴权/DRM/反爬自检/实时接口，离线仍可能不可用
 - 预加载懒加载资源是“尽力而为”：无限滚动/强懒加载站点仍可能漏资源
 - 文件可能很大（这是单文件的天然代价）
+
+## 与其他开源方案对比
+
+OmniClone 的定位是：**在浏览器内对“当前标签页”的最终渲染结果做单文件导出**，并提供两个清晰的预设：
+- **快照模式**：更稳（阻止脚本），适合“只要看起来像/内容完整”
+- **交互模式**：尽量保留脚本与资源内联，并针对现代站点做了 `<base>` 与“静态资源锁定”这类兼容性注入（但通常仍需联网才能补齐动态 chunk）
+
+### 优点（相对通用方案）
+
+- **捕获时机更接近真实用户看到的页面**：在浏览器标签页内运行，能拿到 hydration/运行后 DOM（而不是只靠 HTTP 抓取初始 HTML）
+- **面向 MV3 的下载链路**：SW + offscreen 处理大文件下载，不依赖 `debugger` 权限
+- **对“脚本改 URL”做了额外防护**：交互模式注入“静态资源锁定”，尽量避免已内联资源被站点脚本改回远程 URL
+
+### 缺点（也请直观看到）
+
+- **项目还在原型期**：可配置项不多，鲁棒性与兼容性不如成熟项目
+- **“离线可交互”天然受限**：只要站点依赖后端/鉴权/风控/DRM/实时接口，离线仍会失败
+- **单文件体积可能很大**：这是把资源全部内联带来的必然代价
+- **许可证约束**：当前依赖 `single-file-core`（AGPL-3.0-or-later），发布与分发前建议先理解并遵循其许可证要求
+
+### 竞品/同类开源工具（快速对照）
+
+| 项目 | 输出形态 | 优点 | 局限 |
+| --- | --- | --- | --- |
+| OmniClone（本项目） | 单文件 HTML（快照/交互） | 浏览器内捕获、两种预设、MV3 下载链路、资源锁定注入 | 原型期；交互模式常需联网补资源；受站点后端限制 |
+| [SingleFile（扩展/项目）](https://github.com/gildas-lormeau/SingleFile) | 单文件 HTML | 成熟、配置与选项丰富、社区使用广 | “离线可交互”同样受站点限制；选项较多需要调参 |
+| [monolith（CLI）](https://github.com/Y2Z/monolith) | 单文件 HTML | 命令行友好、适合脚本化/CI、静态站点效果好 | 不在浏览器上下文里运行，动态渲染/登录态页面往往抓不全 |
+| [wget](https://www.gnu.org/software/wget/) / [HTTrack](https://www.httrack.com/) | 多文件镜像 | 可递归抓取、适合站点镜像与批量 | 对 SPA/运行时生成内容不友好；输出多文件，不是“单文件双击即开” |
+| [ArchiveBox](https://github.com/ArchiveBox/ArchiveBox) | 多格式归档（多文件/索引） | 长期归档、索引与批量管理能力强 | 系统更重；通常需要配套服务/索引，不是单文件直开 |
+| [replayweb.page](https://github.com/webrecorder/replayweb.page)（WARC 回放） | WARC + 回放 | 更接近“录制/回放”的交互体验，适合取证/归档 | 不是单文件 HTML；需要回放工具与额外流程 |
+
+> 注：对比基于这些工具的常见定位与默认用法；不同配置/版本可能会改变体验。
+
+## 致谢
+
+- 感谢 [single-file-core](https://github.com/gildas-lormeau/single-file-core)（[npm](https://www.npmjs.com/package/single-file-core)）提供页面序列化与资源内联能力（AGPL-3.0-or-later）
+- 感谢 [SingleFile](https://github.com/gildas-lormeau/SingleFile) 项目与作者的长期维护与开源贡献
 
 ## 目录结构
 

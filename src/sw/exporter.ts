@@ -95,6 +95,20 @@ function sleep(ms: number) {
   return new Promise<void>((r) => setTimeout(r, ms));
 }
 
+/** 尝试把导出阶段/结果回传到页面内浮层（Popup 可能已关闭）。 */
+function sendPageUiMessage(tabId: number, msg: unknown): Promise<void> {
+  return new Promise((resolve) => {
+    try {
+      chrome.tabs.sendMessage(tabId, msg as any, () => {
+        // 无监听/受限页面会抛 lastError：这里静默即可。
+        resolve();
+      });
+    } catch {
+      resolve();
+    }
+  });
+}
+
 /**
  * 生成一个相对安全的文件名：
  * - host + pathname，便于在下载目录里分辨来源
@@ -381,78 +395,96 @@ export async function exportSingleHtml({ tabId, options }: { tabId: number; opti
   const exportId = randomId();
   const jobTimeoutMs = options.mode === "interactive" ? 20 * 60_000 : 10 * 60_000;
 
-  const jobResult = await new Promise<SingleFileJobResult>((resolve, reject) => {
-    const timeoutId = globalThis.setTimeout(() => {
-      reject(new Error("导出超时：页面过大或长时间无响应"));
-      cleanupJob(exportId);
-    }, jobTimeoutMs);
-
-    const job: SingleFileJobState = {
-      tabId,
-      exportId,
-      options,
-      createdAt: Date.now(),
-      meta: {},
-      chunksByIndex: new Map(),
-      timeoutId,
-      resolve,
-      reject,
-    };
-
-    pendingExportIdByTabId.set(tabId, exportId);
-    activeExportIdByTabId.set(tabId, exportId);
-    jobsByExportId.set(exportId, job);
-
-    // 注入脚本：脚本会自行 connect -> OC_SF_REQ -> 领取任务并执行。
-    chrome.scripting
-      .executeScript({
-        target: { tabId },
-        files: ["src/content/singlefile.js"],
-      })
-      .catch((e) => {
-        reject(new Error(`注入 SingleFile 脚本失败：${String((e as Error)?.message ?? e)}`));
-        cleanupJob(exportId);
-      });
-  });
-
-  const baseName = filenameFromUrl(pageUrl);
-  const filename = `${baseName}.html`;
-  const outBlob = new Blob(jobResult.chunks, { type: jobResult.mimeType || "text/html" });
-
-  // 写入 IDB，让 Offscreen 创建 blob URL（避免 SW 里没有 URL.createObjectURL）。
-  await putExportRecord({ id: exportId, createdAt: Date.now(), filename, blob: outBlob });
-
-  let outBytes = 0;
   try {
-    await ensureOffscreenDocument();
-    const created = await sendMessageRetry({
-      type: "OC_OFFSCREEN_CREATE_BLOB_URL",
+    const jobResult = await new Promise<SingleFileJobResult>((resolve, reject) => {
+      const timeoutId = globalThis.setTimeout(() => {
+        reject(new Error("导出超时：页面过大或长时间无响应"));
+        cleanupJob(exportId);
+      }, jobTimeoutMs);
+
+      const job: SingleFileJobState = {
+        tabId,
+        exportId,
+        options,
+        createdAt: Date.now(),
+        meta: {},
+        chunksByIndex: new Map(),
+        timeoutId,
+        resolve,
+        reject,
+      };
+
+      pendingExportIdByTabId.set(tabId, exportId);
+      activeExportIdByTabId.set(tabId, exportId);
+      jobsByExportId.set(exportId, job);
+
+      // 注入脚本：脚本会自行 connect -> OC_SF_REQ -> 领取任务并执行。
+      chrome.scripting
+        .executeScript({
+          target: { tabId },
+          files: ["src/content/singlefile.js"],
+        })
+        .catch((e) => {
+          reject(new Error(`注入 SingleFile 脚本失败：${String((e as Error)?.message ?? e)}`));
+          cleanupJob(exportId);
+        });
+    });
+
+    await sendPageUiMessage(tabId, {
+      type: "OC_PAGE_EXPORT_PHASE",
       exportId,
-      options,
-    } satisfies MsgOffscreenCreateBlobUrl);
-    ensureOk(created);
+      phase: "assembling",
+      message: "捕获完成，正在生成下载文件…",
+    });
 
-    const blobUrl = (created as any).blobUrl as string | undefined;
-    if (!blobUrl) throw new Error("offscreen 未返回 blobUrl");
-    outBytes = Number((created as any).bytes || 0) || 0;
+    const baseName = filenameFromUrl(pageUrl);
+    const filename = `${baseName}.html`;
+    const outBlob = new Blob(jobResult.chunks, { type: jobResult.mimeType || "text/html" });
 
-    const downloadId = await downloadsDownload({ url: blobUrl, filename, saveAs: true });
-    cleanupByDownloadId.set(downloadId, exportId);
+    // 写入 IDB，让 Offscreen 创建 blob URL（避免 SW 里没有 URL.createObjectURL）。
+    await putExportRecord({ id: exportId, createdAt: Date.now(), filename, blob: outBlob });
+
+    let outBytes = 0;
     try {
-      await chrome.storage.session.set({ [`oc_dl_${downloadId}`]: exportId });
-    } catch {
-      // ignore
-    }
-  } catch (e) {
-    // 出错则尽力清理（避免 IDB 残留占空间）
-    try {
+      await sendPageUiMessage(tabId, { type: "OC_PAGE_EXPORT_PHASE", exportId, phase: "offscreen", message: "准备下载…（生成临时 URL）" });
       await ensureOffscreenDocument();
-      await sendMessageRetry({ type: "OC_OFFSCREEN_REVOKE_BLOB_URL", exportId } satisfies MsgOffscreenRevokeBlobUrl);
-    } catch {}
-    await deleteExportRecord(exportId).catch(() => {});
+      const created = await sendMessageRetry({
+        type: "OC_OFFSCREEN_CREATE_BLOB_URL",
+        exportId,
+        options,
+      } satisfies MsgOffscreenCreateBlobUrl);
+      ensureOk(created);
+
+      const blobUrl = (created as any).blobUrl as string | undefined;
+      if (!blobUrl) throw new Error("offscreen 未返回 blobUrl");
+      outBytes = Number((created as any).bytes || 0) || 0;
+
+      await sendPageUiMessage(tabId, { type: "OC_PAGE_EXPORT_PHASE", exportId, phase: "download", message: "即将打开保存对话框…" });
+      const downloadId = await downloadsDownload({ url: blobUrl, filename, saveAs: true });
+      cleanupByDownloadId.set(downloadId, exportId);
+      try {
+        await chrome.storage.session.set({ [`oc_dl_${downloadId}`]: exportId });
+      } catch {
+        // ignore
+      }
+
+      await sendPageUiMessage(tabId, { type: "OC_PAGE_EXPORT_SUCCESS", exportId, filename, bytes: outBytes || outBlob.size || jobResult.bytes || 0 });
+    } catch (e) {
+      await sendPageUiMessage(tabId, { type: "OC_PAGE_EXPORT_ERROR", exportId, error: String((e as Error)?.message ?? e) });
+      // 出错则尽力清理（避免 IDB 残留占空间）
+      try {
+        await ensureOffscreenDocument();
+        await sendMessageRetry({ type: "OC_OFFSCREEN_REVOKE_BLOB_URL", exportId } satisfies MsgOffscreenRevokeBlobUrl);
+      } catch {}
+      await deleteExportRecord(exportId).catch(() => {});
+      throw e;
+    }
+
+    // bytes 以 offscreen 返回为准；若取不到则退化为 Blob size（字符串 blob 也能给出大致大小）
+    return { filename, bytes: outBytes || outBlob.size || jobResult.bytes || 0 };
+  } catch (e) {
+    // 捕获阶段出错（注入失败/SingleFile 失败/超时等）：也尽量回传到页面提示。
+    await sendPageUiMessage(tabId, { type: "OC_PAGE_EXPORT_ERROR", exportId, error: String((e as Error)?.message ?? e) });
     throw e;
   }
-
-  // bytes 以 offscreen 返回为准；若取不到则退化为 Blob size（字符串 blob 也能给出大致大小）
-  return { filename, bytes: outBytes || outBlob.size || jobResult.bytes || 0 };
 }

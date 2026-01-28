@@ -30,6 +30,9 @@ type MsgToSw =
  * 这是“页面级”互斥：新一轮导出必须等上一轮结束。
  */
 const RUN_FLAG = "__OMNICLONE_SINGLEFILE_RUNNING__";
+const PAGE_UI_FLAG = "__OMNICLONE_PAGE_UI__";
+const PAGE_UI_LISTENER_FLAG = "__OMNICLONE_PAGE_UI_LISTENER__";
+const PAGE_UI_CLASS = "single-file-ui-element";
 
 function isRunning(): boolean {
   return Boolean((globalThis as any)[RUN_FLAG]);
@@ -37,6 +40,274 @@ function isRunning(): boolean {
 
 function setRunning(v: boolean) {
   (globalThis as any)[RUN_FLAG] = v;
+}
+
+type PageUiMsgFromSw =
+  | { type: "OC_PAGE_EXPORT_PHASE"; exportId: string; phase: string; message?: string }
+  | { type: "OC_PAGE_EXPORT_SUCCESS"; exportId: string; filename: string; bytes?: number }
+  | { type: "OC_PAGE_EXPORT_ERROR"; exportId: string; error: string };
+
+type ProgressOverlay = {
+  exportId: string;
+  setStatus: (s: {
+    tone?: "running" | "ok" | "danger";
+    title?: string;
+    subtitle?: string;
+    left?: string;
+    right?: string;
+    detail?: string;
+    progress?: { mode: "indeterminate" | "determinate"; value?: number };
+  }) => void;
+  close: () => void;
+};
+
+function fmtBytes(bytes: number) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"] as const;
+  let idx = 0;
+  let value = bytes;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  const fixed = idx === 0 ? 0 : value >= 10 ? 1 : 2;
+  return `${value.toFixed(fixed)} ${units[idx]}`;
+}
+
+function stageName(step: number) {
+  switch (step) {
+    case 0:
+      return "解析与清理";
+    case 1:
+      return "抓取与内联资源";
+    case 2:
+      return "替换文档引用";
+    case 3:
+      return "后处理";
+    case 4:
+      return "收尾";
+    default:
+      return "处理中";
+  }
+}
+
+function ensureProgressOverlay(exportId: string, options: ExportOptions): ProgressOverlay {
+  const g = globalThis as any;
+  const existing = g[PAGE_UI_FLAG] as ProgressOverlay | undefined;
+  if (existing && existing.exportId === exportId) return existing;
+
+  // 若上一次浮层还在，先关掉（避免残留占屏幕）。
+  try {
+    existing?.close();
+  } catch {}
+
+  const host = document.createElement("div");
+  host.className = `${PAGE_UI_CLASS} omniclone-progress-host`;
+  host.setAttribute("data-omniclone", "progress");
+  host.style.position = "fixed";
+  host.style.top = "14px";
+  host.style.right = "14px";
+  host.style.width = "320px";
+  host.style.maxWidth = "calc(100vw - 28px)";
+  host.style.zIndex = "2147483647";
+  host.style.pointerEvents = "auto";
+
+  const root = host.attachShadow({ mode: "open" });
+  const style = document.createElement("style");
+  style.textContent = `
+:host{all:initial;position:fixed;top:14px;right:14px;width:320px;max-width:calc(100vw - 28px);z-index:2147483647;pointer-events:auto}
+*{box-sizing:border-box}
+.wrap{font:13px/1.4 ui-sans-serif,system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial;color:rgba(28,28,30,.95);pointer-events:none}
+.card{background:rgba(255,255,255,.86);border:1px solid rgba(0,0,0,.10);border-radius:14px;box-shadow:0 1px 2px rgba(0,0,0,.06),0 18px 44px rgba(0,0,0,.18);padding:10px 10px}
+.hdr{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+.brand{display:flex;flex-direction:column;gap:2px;min-width:0}
+.title{font-weight:750;letter-spacing:.2px}
+.subtitle{font-size:12px;color:rgba(60,60,67,.66)}
+.close{pointer-events:auto;appearance:none;border:0;background:transparent;color:rgba(60,60,67,.66);padding:4px;border-radius:8px;cursor:pointer;line-height:0}
+.close:hover{background:rgba(0,0,0,.06);color:rgba(28,28,30,.95)}
+.bar{margin-top:10px;height:8px;border-radius:999px;background:rgba(0,0,0,.08);overflow:hidden}
+.fill{height:100%;width:0%;background:#0a84ff;border-radius:999px;transition:width 180ms ease}
+.bar.ind .fill{width:36%;animation:ocind 1.05s ease-in-out infinite}
+@keyframes ocind{0%{transform:translateX(-120%)}50%{transform:translateX(60%)}100%{transform:translateX(220%)}}
+.meta{margin-top:8px;display:flex;align-items:center;justify-content:space-between;gap:10px;font-size:12px;color:rgba(60,60,67,.66)}
+.mono{font-variant-numeric:tabular-nums;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,\"Liberation Mono\",\"Courier New\",monospace}
+.detail{margin-top:6px;font-size:12px;color:rgba(60,60,67,.66);word-break:break-word}
+.tone-ok .fill{background:#2ac769}
+.tone-danger .fill{background:#ff453a}
+@media (prefers-color-scheme: dark){
+  .wrap{color:rgba(255,255,255,.92)}
+  .card{background:rgba(21,24,34,.86);border-color:rgba(255,255,255,.14);box-shadow:0 1px 2px rgba(0,0,0,.35),0 18px 44px rgba(0,0,0,.55)}
+  .subtitle,.meta,.detail{color:rgba(235,235,245,.62)}
+  .bar{background:rgba(255,255,255,.12)}
+  .close{color:rgba(235,235,245,.62)}
+  .close:hover{background:rgba(255,255,255,.10);color:rgba(255,255,255,.92)}
+}
+`;
+  root.appendChild(style);
+
+  const wrap = document.createElement("div");
+  wrap.className = "wrap";
+  wrap.innerHTML = `
+  <div class="card tone-running">
+    <div class="hdr">
+      <div class="brand">
+        <div class="title">OmniClone 导出中</div>
+        <div class="subtitle">准备中…</div>
+      </div>
+      <button class="close" type="button" aria-label="关闭">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M6 6L18 18M18 6L6 18" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        </svg>
+      </button>
+    </div>
+    <div class="bar ind"><div class="fill"></div></div>
+    <div class="meta">
+      <div class="left">模式：${options.mode === "interactive" ? "交互" : "快照"}</div>
+      <div class="right mono">0s</div>
+    </div>
+    <div class="detail"></div>
+  </div>
+  `.trim();
+
+  root.appendChild(wrap);
+
+  const card = wrap.querySelector(".card") as HTMLDivElement | null;
+  const titleEl = wrap.querySelector(".title") as HTMLDivElement | null;
+  const subEl = wrap.querySelector(".subtitle") as HTMLDivElement | null;
+  const bar = wrap.querySelector(".bar") as HTMLDivElement | null;
+  const fill = wrap.querySelector(".fill") as HTMLDivElement | null;
+  const left = wrap.querySelector(".left") as HTMLDivElement | null;
+  const right = wrap.querySelector(".right") as HTMLDivElement | null;
+  const detailEl = wrap.querySelector(".detail") as HTMLDivElement | null;
+  const closeBtn = wrap.querySelector(".close") as HTMLButtonElement | null;
+
+  const startedAt = Date.now();
+  const tickId = globalThis.setInterval(() => {
+    if (!right) return;
+    const s = Math.max(0, Math.round((Date.now() - startedAt) / 1000));
+    right.textContent = `${s}s`;
+  }, 1000);
+
+  const close = () => {
+    try {
+      clearInterval(tickId);
+    } catch {}
+    try {
+      host.remove();
+    } catch {}
+    if (g[PAGE_UI_FLAG]?.exportId === exportId) {
+      delete g[PAGE_UI_FLAG];
+    }
+  };
+
+  closeBtn?.addEventListener(
+    "click",
+    () => {
+      close();
+    },
+    { once: true },
+  );
+
+  // 先挂到 DOM，再返回 controller（避免某些站点在未 attach 时测量/渲染异常）。
+  try {
+    (document.documentElement || document.body || document).appendChild(host);
+  } catch {
+    try {
+      document.body?.appendChild(host);
+    } catch {}
+  }
+
+  const controller: ProgressOverlay = {
+    exportId,
+    setStatus: (s) => {
+      try {
+        if (s.tone && card) {
+          card.classList.remove("tone-running", "tone-ok", "tone-danger");
+          card.classList.add(`tone-${s.tone}`);
+        }
+        if (s.title != null && titleEl) titleEl.textContent = s.title;
+        if (s.subtitle != null && subEl) subEl.textContent = s.subtitle;
+        if (s.left != null && left) left.textContent = s.left;
+        if (s.right != null && right) right.textContent = s.right;
+        if (s.detail != null && detailEl) detailEl.textContent = s.detail;
+
+        if (s.progress && bar && fill) {
+          if (s.progress.mode === "indeterminate") {
+            bar.classList.add("ind");
+            fill.style.width = "36%";
+          } else {
+            bar.classList.remove("ind");
+            const v = Math.max(0, Math.min(1, Number(s.progress.value ?? 0)));
+            fill.style.width = `${(v * 100).toFixed(1)}%`;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    },
+    close,
+  };
+
+  g[PAGE_UI_FLAG] = controller;
+  return controller;
+}
+
+function ensurePageUiListener() {
+  const g = globalThis as any;
+  if (g[PAGE_UI_LISTENER_FLAG]) return;
+  g[PAGE_UI_LISTENER_FLAG] = true;
+
+  chrome.runtime.onMessage.addListener((raw: unknown) => {
+    const msg = raw as PageUiMsgFromSw;
+    if (!msg || typeof msg !== "object" || !("type" in msg)) return;
+    if (
+      msg.type !== "OC_PAGE_EXPORT_PHASE" &&
+      msg.type !== "OC_PAGE_EXPORT_SUCCESS" &&
+      msg.type !== "OC_PAGE_EXPORT_ERROR"
+    ) {
+      return;
+    }
+
+    const ui = (globalThis as any)[PAGE_UI_FLAG] as ProgressOverlay | undefined;
+    if (!ui) return;
+    if (!("exportId" in msg) || String((msg as any).exportId) !== ui.exportId) return;
+
+    if (msg.type === "OC_PAGE_EXPORT_PHASE") {
+      const subtitle = msg.message ? String(msg.message) : "处理中…";
+      ui.setStatus({ subtitle, progress: { mode: "indeterminate" } });
+      return;
+    }
+
+    if (msg.type === "OC_PAGE_EXPORT_SUCCESS") {
+      const filename = String(msg.filename || "导出文件");
+      const bytes = Number(msg.bytes || 0) || 0;
+      ui.setStatus({
+        tone: "ok",
+        title: "OmniClone 导出完成",
+        subtitle: "已触发浏览器下载",
+        left: bytes ? `大小：${fmtBytes(bytes)}` : undefined,
+        detail: filename,
+        progress: { mode: "determinate", value: 1 },
+      });
+      // 给用户一点时间看结果，再自动淡出（可手动关闭）。
+      globalThis.setTimeout(() => {
+        try {
+          ui.close();
+        } catch {}
+      }, 8000);
+      return;
+    }
+
+    if (msg.type === "OC_PAGE_EXPORT_ERROR") {
+      ui.setStatus({
+        tone: "danger",
+        title: "OmniClone 导出失败",
+        subtitle: "请稍后重试",
+        detail: String(msg.error || "未知错误"),
+        progress: { mode: "determinate", value: 1 },
+      });
+    }
+  });
 }
 
 /** 把字符串切分成较小块，便于通过 Port 传输。 */
@@ -78,6 +349,101 @@ function injectIntoHead(html: string, snippet: string, marker: string): string {
   const gtIdx = s.indexOf(">", headIdx);
   if (gtIdx === -1) return snippet + "\n" + s;
   return s.slice(0, gtIdx + 1) + "\n" + snippet + "\n" + s.slice(gtIdx + 1);
+}
+
+function getHostnameFromUrl(url: string): string {
+  try {
+    return new URL(String(url || "")).hostname;
+  } catch {
+    return "";
+  }
+}
+
+function escapeRegExp(s: string): string {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function hostMatchesSuffixes(host: string, suffixes: string[]): boolean {
+  const h = String(host || "").toLowerCase();
+  return suffixes.some((s) => {
+    const suf = String(s || "").toLowerCase();
+    if (!suf) return false;
+    return h === suf || h.endsWith("." + suf);
+  });
+}
+
+/**
+ * 交互模式的“离线净化”：
+ * - 目标：尽量保留站点脚本，但移除一些在 file:// / 本地打开时容易触发「黑屏/跳转/风控」的脚本片段。
+ * - 目前以你给的两个站点为主做了“很克制”的定点修复：
+ *   - v.qq.com：去掉强制跳转到 https://v.qq.com/error.html 的内联脚本
+ *   - youku.com：移除 AWSC/baxia/alilog/mmstat/fourier 等风控/埋点脚本（避免离线触发自检）
+ */
+function sanitizeInteractiveHtml(html: string, baseHref: string): string {
+  let out = String(html ?? "");
+  if (!out) return out;
+
+  const host = getHostnameFromUrl(baseHref);
+  if (!host) return out;
+
+  // v.qq：离线打开会被内联脚本重定向到 error.html
+  if (host === "v.qq.com" || host.endsWith(".v.qq.com")) {
+    out = out.replace(/<script\b[^>]*>[\s\S]*?v\.qq\.com\/error\.html[\s\S]*?<\/script>/gi, "");
+  }
+
+  /**
+   * 一类“举一反三”的根因：大型 SPA（尤其视频站）在 file:// 下跑主站 bundle 时，
+   * 常见会因为鉴权/接口/风控/协议判断失败导致 hydration 后把根节点清空/隐藏，表现为「闪一下就黑屏/白屏」。
+   *
+   * 处理策略（交互模式的离线兜底）：
+   * - 对一些高风险站点：直接移除所有带 src 的脚本（通常就是主站 vendors/runtime/app 入口）
+   * - 保留静态 DOM + CSS（SingleFile 已捕获），让导出的 HTML 至少“可打开可浏览”
+   *
+   * 说明：这不会影响你把文件放到本地 HTTP 服务（http://127.0.0.1）后再尝试恢复交互，
+   * 因为这一步只发生在“导出文件内容”层面；若你确实需要离线交互，通常已经超出单 HTML 的能力范围（需要录制/回放接口）。
+   */
+  const stripSrcScriptsForHosts = [
+    // 已验证会在 file:// 下清空根节点/黑屏
+    "youku.com",
+    "v.qq.com",
+    // 常见同类站点（SPA + 风控/鉴权依赖重），提前做离线兜底
+    "iqiyi.com",
+    "mgtv.com",
+    "bilibili.com",
+    "douyin.com",
+    "kuaishou.com",
+    "ixigua.com",
+  ];
+  if (hostMatchesSuffixes(host, stripSrcScriptsForHosts)) {
+    // 只移除 SingleFile 记录了原始 src 的脚本（data-sf-original-src），避免误伤内联脚本里的 HTML 字符串片段。
+    out = out.replace(
+      /<script\b(?=[^>]*\bdata-sf-original-src\s*=\s*(?:"[^"]*"|'[^']*'))(?=[^>]*\bsrc\s*=\s*(?:"[^"]*"|'[^']*'))[^>]*>[\s\S]*?<\/script>/gi,
+      "",
+    );
+  }
+
+  // youku：额外移除容易触发风控/黑屏的脚本（即使未来不走“全剥离 src 脚本”也能降低离线自检概率）
+  if (host === "www.youku.com" || host.endsWith(".youku.com")) {
+    const riskyOriginalSrcSubstrings = [
+      "AWSC/",
+      "baxia",
+      "alilog",
+      "log.mmstat.com",
+      "fourier.taobao.com",
+      "fourier.alibaba.com",
+      "scout/probe_cdn",
+      "gdtimg.com",
+      "kplayer/adreport",
+    ];
+    const pattern = riskyOriginalSrcSubstrings.map(escapeRegExp).join("|");
+    const re = new RegExp(
+      `<script\\b[^>]*\\bdata-sf-original-src=\"[^\"]*(?:${pattern})[^\"]*\"[^>]*>[\\s\\S]*?<\\/script>`,
+      "gi",
+    );
+    out = out.replace(re, "");
+  }
+
+  return out;
 }
 
 function buildAssetLockScriptSnippet(baseHref: string): { snippet: string; marker: string } {
@@ -519,6 +885,27 @@ async function runSingleFileProcessor(sfOptions: Record<string, any>) {
 }
 
 async function runSingleFile(exportId: string, options: ExportOptions, port: chrome.runtime.Port): Promise<void> {
+  ensurePageUiListener();
+  const ui = ensureProgressOverlay(exportId, options);
+  ui.setStatus({ subtitle: "初始化导出任务…", progress: { mode: "indeterminate" } });
+
+  let maxResources = 0;
+  let loadedResources = 0;
+  let lastUiAt = 0;
+  let lastStage = "";
+  const bumpResourceUi = (force?: boolean) => {
+    const now = Date.now();
+    if (!force && now - lastUiAt < 120) return;
+    lastUiAt = now;
+    const left = maxResources > 0 ? `资源：${loadedResources}/${maxResources}` : `资源：${loadedResources}/?`;
+    const value = maxResources > 0 ? Math.max(0, Math.min(1, loadedResources / maxResources)) : undefined;
+    ui.setStatus({
+      subtitle: lastStage || "抓取资源中…",
+      left,
+      progress: maxResources > 0 ? { mode: "determinate", value } : { mode: "indeterminate" },
+    });
+  };
+
   /**
    * SingleFile 选项非常多，这里只保留“最关键且可解释”的少量开关，避免变成配置屎山。
    *
@@ -557,6 +944,51 @@ async function runSingleFile(exportId: string, options: ExportOptions, port: chr
     removeFrames: false,
     // 也可以把保存注释关掉，但保留它便于诊断来源
     insertSingleFileComment: true,
+    onprogress: (event: any) => {
+      try {
+        if (!event || typeof event !== "object") return;
+        const t = String(event.type || "");
+        if (t === event.PAGE_LOADING) {
+          lastStage = "读取页面…";
+          bumpResourceUi(true);
+          return;
+        }
+        if (t === event.PAGE_LOADED) {
+          lastStage = "页面已载入，准备处理…";
+          bumpResourceUi(true);
+          return;
+        }
+        if (t === event.RESOURCES_INITIALIZING) {
+          lastStage = "初始化资源队列…";
+          bumpResourceUi(true);
+          return;
+        }
+        if (t === event.RESOURCES_INITIALIZED) {
+          maxResources = Number(event?.detail?.max || 0) || 0;
+          loadedResources = 0;
+          lastStage = "开始抓取资源…";
+          bumpResourceUi(true);
+          return;
+        }
+        if (t === event.RESOURCE_LOADED) {
+          loadedResources += 1;
+          bumpResourceUi();
+          return;
+        }
+        if (t === event.STAGE_STARTED) {
+          const step = Number(event?.detail?.step);
+          if (Number.isFinite(step)) lastStage = stageName(step);
+          bumpResourceUi(true);
+          return;
+        }
+        if (t === event.PAGE_ENDED) {
+          lastStage = "资源抓取完成，正在生成 HTML…";
+          bumpResourceUi(true);
+        }
+      } catch {
+        // ignore
+      }
+    },
   };
 
   const pageData = await runSingleFileProcessor(sfOptions);
@@ -592,14 +1024,31 @@ async function runSingleFile(exportId: string, options: ExportOptions, port: chr
     html = injectIntoHead(html, snippet, marker);
   }
 
+  // 交互模式：对部分站点做“离线净化”，移除会导致黑屏/跳转的风控脚本
+  if (interactive) {
+    html = sanitizeInteractiveHtml(html, baseHref || String(location.href || ""));
+  }
+
   // 先发 meta：让 SW 知道文件名/类型（即使后续 chunk 失败也更好定位问题）
+  ui.setStatus({ subtitle: "生成 HTML 完成，正在传输到扩展…", progress: { mode: "indeterminate" } });
   port.postMessage({ type: "OC_SF_META", exportId, filename, mimeType } satisfies MsgToSw);
 
   const chunks = splitToChunks(html);
+  const totalChunks = chunks.length;
   for (let i = 0; i < chunks.length; i += 1) {
     port.postMessage({ type: "OC_SF_CHUNK_TEXT", exportId, index: i, data: chunks[i]! } satisfies MsgToSw);
+    // 传输进度：避免每个 chunk 都刷 UI（大页面会很频繁）
+    if (i === 0 || i === totalChunks - 1 || i % 6 === 0) {
+      ui.setStatus({
+        subtitle: "正在传输数据…",
+        left: `分块：${Math.min(i + 1, totalChunks)}/${totalChunks}`,
+        progress: { mode: "determinate", value: totalChunks > 0 ? (i + 1) / totalChunks : 0 },
+      });
+    }
   }
   port.postMessage({ type: "OC_SF_DONE", exportId, chunks: chunks.length, bytes: utf8ByteLength(html) } satisfies MsgToSw);
+
+  ui.setStatus({ subtitle: "已捕获页面，正在准备下载…", progress: { mode: "indeterminate" } });
 }
 
 /**
@@ -610,6 +1059,7 @@ async function runSingleFile(exportId: string, options: ExportOptions, port: chr
  * - 因此必须做到“无任务就退出 / 有任务就只跑一次”
  */
 function main() {
+  ensurePageUiListener();
   const port = chrome.runtime.connect({ name: PORT_NAME });
 
   port.onMessage.addListener((msg: MsgFromSw) => {
@@ -643,8 +1093,19 @@ function main() {
     }
 
     setRunning(true);
+    const ui = ensureProgressOverlay(exportId, options);
+    ui.setStatus({ subtitle: "已开始导出…", progress: { mode: "indeterminate" } });
     runSingleFile(exportId, options, port)
       .catch((e) => {
+        try {
+          ui.setStatus({
+            tone: "danger",
+            title: "OmniClone 导出失败",
+            subtitle: "捕获阶段出错",
+            detail: String((e as Error)?.message ?? e),
+            progress: { mode: "determinate", value: 1 },
+          });
+        } catch {}
         port.postMessage({
           type: "OC_SF_FAIL",
           exportId,

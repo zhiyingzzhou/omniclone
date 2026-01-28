@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from "react";
 
 import type { Err, ExportMode, ExportOptions, ExportState, StatusResponse } from "../../shared/protocol";
 import type { MsgExport, MsgGetStatus, OmniCloneMessage, Ok } from "../../shared/protocol";
+import { OmniCloneLogo } from "./OmniCloneLogo";
 
 /**
  * Popup 主界面（React）：
@@ -162,8 +163,13 @@ export function App() {
     <main className="oc">
       <header className="oc__hdr">
         <div className="oc__brand">
-          <div className="oc__title">OmniClone</div>
-          <div className="oc__sub">全域克隆 · 单文件离线导出</div>
+          <div className="oc__mark">
+            <OmniCloneLogo className="oc__markSvg" focusable="false" />
+          </div>
+          <div className="oc__brandText">
+            <div className="oc__title">OmniClone</div>
+            <div className="oc__sub">全域克隆 · 单文件离线导出</div>
+          </div>
         </div>
         <div className="oc__badges">
           <span className={`badge badge--${exportBadge.tone}`}>{exportBadge.label}</span>

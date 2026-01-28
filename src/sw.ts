@@ -30,6 +30,79 @@ const exportStatusByTabId = new Map<number, ExportStatus>();
  */
 const exportBytesByTabId = new Map<number, number>();
 
+/**
+ * Action 图标角标（badge）：
+ * - 导出中：显示一个“旋转”loading
+ * - 导出完成/失败：短暂提示后清空
+ *
+ * 说明：角标位置由浏览器决定（通常在图标角上），无法精确控制“右下角”。
+ */
+const badgeTimerByTabId = new Map<number, ReturnType<typeof setInterval>>();
+const badgeClearTimerByTabId = new Map<number, ReturnType<typeof setTimeout>>();
+const BADGE_FRAMES = ["◐", "◓", "◑", "◒"] as const;
+const BADGE_COLOR_LOADING = "#0a84ff";
+const BADGE_COLOR_OK = "#2ac769";
+const BADGE_COLOR_ERR = "#ff453a";
+
+function clearBadgeTimers(tabId: number) {
+  const t1 = badgeTimerByTabId.get(tabId);
+  if (t1 != null) {
+    try {
+      clearInterval(t1);
+    } catch {}
+    badgeTimerByTabId.delete(tabId);
+  }
+  const t2 = badgeClearTimerByTabId.get(tabId);
+  if (t2 != null) {
+    try {
+      clearTimeout(t2);
+    } catch {}
+    badgeClearTimerByTabId.delete(tabId);
+  }
+}
+
+function setBadge(tabId: number, text: string, color?: string) {
+  if (!chrome.action) return;
+  if (color) chrome.action.setBadgeBackgroundColor({ tabId, color }).catch(() => {});
+  chrome.action.setBadgeText({ tabId, text }).catch(() => {});
+}
+
+function startBadgeLoading(tabId: number) {
+  clearBadgeTimers(tabId);
+  if (!chrome.action) return;
+  let idx = 0;
+  setBadge(tabId, BADGE_FRAMES[idx], BADGE_COLOR_LOADING);
+  const timerId = globalThis.setInterval(() => {
+    idx = (idx + 1) % BADGE_FRAMES.length;
+    chrome.action.setBadgeText({ tabId, text: BADGE_FRAMES[idx] }).catch(() => {});
+  }, 240);
+  badgeTimerByTabId.set(tabId, timerId);
+}
+
+function stopBadgeLoading(tabId: number) {
+  const t = badgeTimerByTabId.get(tabId);
+  if (t != null) {
+    try {
+      clearInterval(t);
+    } catch {}
+    badgeTimerByTabId.delete(tabId);
+  }
+}
+
+function flashBadgeResult(tabId: number, kind: "ok" | "err") {
+  stopBadgeLoading(tabId);
+  clearBadgeTimers(tabId);
+  if (kind === "ok") {
+    setBadge(tabId, "✓", BADGE_COLOR_OK);
+    const tid = globalThis.setTimeout(() => setBadge(tabId, ""), 1400);
+    badgeClearTimerByTabId.set(tabId, tid);
+    return;
+  }
+  setBadge(tabId, "!", BADGE_COLOR_ERR);
+  const tid = globalThis.setTimeout(() => setBadge(tabId, ""), 3500);
+  badgeClearTimerByTabId.set(tabId, tid);
+}
+
 function getExportStatus(tabId: number): ExportStatus {
   return exportStatusByTabId.get(tabId) ?? { state: "idle" };
 }
@@ -79,12 +152,14 @@ chrome.runtime.onMessage.addListener((msg: OmniCloneMessage, _sender, sendRespon
           return { ok: false, error: "当前标签页正在导出，请稍候" } satisfies Err;
         }
         setExportStatus(tabId, { state: "exporting", startedAt });
+        startBadgeLoading(tabId);
 
         try {
           const options = normalizeExportOptions((msg as MsgExport).options);
           const result = await exportSingleHtml({ tabId, options });
           exportBytesByTabId.set(tabId, result.bytes || 0);
           setExportStatus(tabId, { state: "success", filename: result.filename, startedAt, endedAt: Date.now() });
+          flashBadgeResult(tabId, "ok");
         } catch (e) {
           setExportStatus(tabId, {
             state: "error",
@@ -92,6 +167,7 @@ chrome.runtime.onMessage.addListener((msg: OmniCloneMessage, _sender, sendRespon
             startedAt,
             endedAt: Date.now(),
           });
+          flashBadgeResult(tabId, "err");
           throw e;
         }
 
