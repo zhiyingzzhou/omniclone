@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "OmniClone（全域克隆）",
+  "version": "0.1.0",
+  "description": "一键导出离线文件（快照 HTML / 交互 HTML），尽量还原页面样式与纯前端交互。",
+  "action": {
+    "default_title": "OmniClone",
+    "default_popup": "src/popup/popup.html"
+  },
+  "background": {
+    "service_worker": "src/sw.js",
+    "type": "module"
+  },
+  "permissions": ["activeTab", "scripting", "downloads", "storage", "offscreen"],
+  "host_permissions": ["<all_urls>"]
+}
