@@ -1,3 +1,6 @@
 node_modules
 dist
 .DS_Store
+omniclone-v*-chrome.zip
+omniclone-v*-chrome.crx
+omniclone*.pem

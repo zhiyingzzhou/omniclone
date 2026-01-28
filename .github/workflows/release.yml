@@ -1,0 +1,59 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Pack Chrome extension (zip)
+        run: |
+          ZIP_ARTIFACT="omniclone-${GITHUB_REF_NAME}-chrome.zip"
+          (cd dist && zip -r "../$ZIP_ARTIFACT" . -x "*.DS_Store" -x "__MACOSX/*" -x "*/__MACOSX/*" -x "._*" -x "*/._*")
+          echo "ZIP_ARTIFACT=$ZIP_ARTIFACT" >> "$GITHUB_ENV"
+
+      - name: Pack Chrome extension (crx)
+        env:
+          # 可选：把签名私钥 PEM 做 base64 存到 Secrets（建议），避免每次 Release 生成不同扩展 ID。
+          # 不配置也能生成 CRX（会在 CI 内生成临时 pem），但用户安装后无法“覆盖安装更新”。
+          CRX_KEY_B64: ${{ secrets.CRX_KEY_B64 }}
+        run: |
+          CRX_ARTIFACT="omniclone-${GITHUB_REF_NAME}-chrome.crx"
+          if [ -n "${CRX_KEY_B64:-}" ]; then
+            echo "$CRX_KEY_B64" | base64 -d > omniclone.pem
+          fi
+          ./node_modules/.bin/crx3 -p omniclone.pem -o "$CRX_ARTIFACT" dist
+          echo "CRX_ARTIFACT=$CRX_ARTIFACT" >> "$GITHUB_ENV"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ env.ZIP_ARTIFACT }}
+            ${{ env.CRX_ARTIFACT }}
+          generate_release_notes: true
+

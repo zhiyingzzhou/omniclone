@@ -37,6 +37,10 @@ npm run dev
 2. 访问 `chrome://extensions/`，开启“开发者模式”
 3. 点击“加载已解压的扩展程序”，选择 `dist/` 目录
 
+也可以从 GitHub Releases 下载 `omniclone-vX.Y.Z-chrome.zip`，解压后在 `chrome://extensions/` 里选择解压目录加载。
+
+如果你看到 Release 里有 `*.crx`：这是“扩展安装包”格式，但 **Chrome 现在通常不允许从 GitHub 直接安装 CRX**（更推荐发布到 Chrome Web Store 一键安装）。CRX 更常用于企业策略/内网分发，或其他 Chromium 浏览器的侧载场景。
+
 > 导出会用到 `offscreen` 权限（MV3 的隐藏文档能力），用于生成 blob URL 并下载。
 
 ## 使用
